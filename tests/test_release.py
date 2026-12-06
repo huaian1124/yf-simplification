@@ -3,12 +3,13 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from tarfile import open as tar_open
 from zipfile import ZipFile
 
-from build_release import CORE_NAMES, HARNESS, ROOT, SKILL
+from build_release import CORE_NAMES, HARNESS, ROOT, SKILL, build
 
 
 VERSION = json.loads((HARNESS / "package.json").read_bytes())["version"]
@@ -16,6 +17,16 @@ RELEASE = ROOT / "release" / f"v{VERSION}"
 
 
 class ReleaseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build()
+
+    def test_rebuild_is_byte_identical(self):
+        original = (RELEASE / "SHA256SUMS").read_bytes()
+        time.sleep(1.1)
+        build()
+        self.assertEqual((RELEASE / "SHA256SUMS").read_bytes(), original)
+
     def test_each_bundle_runs_all_portable_commands(self):
         bundles = {
             f"yf-simplification-{VERSION}.zip": ("yf-simplification/", ("agents/openai.yaml",)),

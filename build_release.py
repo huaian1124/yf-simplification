@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
 import re
 from tarfile import TarInfo, open as tar_open
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parent
@@ -39,11 +40,14 @@ def build() -> list[Path]:
         path = release / filename
         with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
             for relative, payload in sorted(entries.items()):
-                archive.writestr(prefix + relative, payload)
+                entry = ZipInfo(prefix + relative)
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                archive.writestr(entry, payload, compress_type=ZIP_DEFLATED)
         files.append(path)
 
     path = release / f"dsh-yf-simplification-{version}.tgz"
-    with tar_open(path, "w:gz") as archive:
+    with GzipFile(filename=str(path), mode="wb", mtime=0) as compressed, tar_open(fileobj=compressed, mode="w") as archive:
         for relative, payload in sorted({**core, **harness}.items()):
             member = TarInfo("package/" + relative)
             member.size = len(payload)

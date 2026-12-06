@@ -17,8 +17,11 @@ RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".aider.conf.yml"
 
 
 def inventory(repo: Path) -> dict:
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], encoding="ascii"
+    ).strip()
     names = subprocess.check_output(
-        ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"]
+        ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", commit]
     )
     files = []
     for record in names.split(b"\0"):
@@ -30,9 +33,6 @@ def inventory(repo: Path) -> dict:
         rule_dir = path.parts[:2] == (".cursor", "rules") or path.parts[0] in {".clinerules", ".windsurf"}
         if kind == "blob" and (path.suffix in TEXT_SUFFIXES or path.name in RULE_NAMES or rule_dir):
             files.append({"path": rel, "bytes": int(size), "blob": digest, "symlink": mode == "120000"})
-    commit = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], encoding="ascii"
-    ).strip()
     return {"commit": commit, "files": files, "total_bytes": sum(item["bytes"] for item in files)}
 
 
@@ -80,6 +80,10 @@ def write_json(path: Path, payload: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def load_scores(path: Path) -> list[dict]:
+    return json.loads(path.read_text(encoding="utf-8-sig"))["trials"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="审计仓库文本、预登记封存及消融门槛复核。")
     parser.add_argument("--output", type=Path, help="将 JSON 直接写入指定 UTF-8 文件")
@@ -88,8 +92,13 @@ def main() -> None:
     sub.add_parser("seal", help="生成预登记输入文件的 SHA-256").add_argument("files", nargs="+", type=Path)
     criterion = sub.add_parser("gate", help="用已解盲的九份评分计算保留条件")
     criterion.add_argument("scores", type=Path)
-    criterion.add_argument("--max-score", type=float, default=10)
-    criterion.add_argument("--min-gap", type=float, default=2)
+    batch = sub.add_parser("batch", help="一次回读盘点、封存和已经解盲的评分")
+    batch.add_argument("repo", type=Path)
+    batch.add_argument("scores", type=Path)
+    batch.add_argument("files", type=Path, nargs="+")
+    for command in (criterion, batch):
+        command.add_argument("--max-score", type=float, default=10)
+        command.add_argument("--min-gap", type=float, default=2)
     args = parser.parse_args()
     try:
         if args.action == "inventory":
@@ -97,8 +106,9 @@ def main() -> None:
         elif args.action == "seal":
             result = seal(args.files)
         else:
-            rows = json.loads(args.scores.read_text(encoding="utf-8-sig"))["trials"]
-            result = gate(rows, args.max_score, args.min_gap)
+            result = gate(load_scores(args.scores), args.max_score, args.min_gap)
+            if args.action == "batch":
+                result = {"inventory": inventory(args.repo), "seal": seal(args.files), "gate": result}
         rendered = json.dumps(result, ensure_ascii=args.output is None, indent=2) + "\n"
         if args.output is None:
             print(rendered, end="")
