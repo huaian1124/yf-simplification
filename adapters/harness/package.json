@@ -1,0 +1,20 @@
+{
+  "name": "dsh-yf-simplification",
+  "version": "1.1.0",
+  "description": "Repository instruction audit and blind ablation skill for DeepSeek Harness",
+  "type": "module",
+  "main": "./dsh-plugin.mjs",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0"
+  },
+  "exports": {
+    ".": "./dsh-plugin.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

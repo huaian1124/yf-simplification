@@ -1,0 +1,4 @@
+interface:
+  display_name: "yf-simplification"
+  short_description: "审计仓库中的智能体指令，以可执行检查和独立盲评决定删减与保留"
+  default_prompt: "用 $yf-simplification 审计当前仓库，落实可执行约束并按盲评实证精简指令。"

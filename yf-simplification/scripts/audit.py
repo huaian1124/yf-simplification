@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from math import isfinite
+from pathlib import Path, PurePosixPath
+from statistics import median
+import subprocess
+from tempfile import NamedTemporaryFile
+
+
+TEXT_SUFFIXES = {".md", ".markdown", ".mdc", ".rst", ".adoc", ".txt", ".rules"}
+RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".aider.conf.yml",
+              "agents", "claude", "gemini", "spec", "skill"}
+
+
+def inventory(repo: Path) -> dict:
+    names = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"]
+    )
+    files = []
+    for record in names.split(b"\0"):
+        if not record:
+            continue
+        header, rel = record.decode("utf-8", errors="surrogateescape").split("\t", 1)
+        mode, kind, digest, size = header.split()
+        path = PurePosixPath(rel.lower())
+        rule_dir = path.parts[:2] == (".cursor", "rules") or path.parts[0] in {".clinerules", ".windsurf"}
+        if kind == "blob" and (path.suffix in TEXT_SUFFIXES or path.name in RULE_NAMES or rule_dir):
+            files.append({"path": rel, "bytes": int(size), "blob": digest, "symlink": mode == "120000"})
+    commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], encoding="ascii"
+    ).strip()
+    return {"commit": commit, "files": files, "total_bytes": sum(item["bytes"] for item in files)}
+
+
+def seal(paths: list[Path]) -> dict:
+    return {
+        "sealed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sha256": {str(path): sha256(path.read_bytes()).hexdigest() for path in paths},
+    }
+
+
+def gate(rows: list[dict], max_score: float = 10, min_gap: float = 2) -> dict:
+    if not 0 < min_gap <= max_score or not isfinite(max_score):
+        raise ValueError("需要有效量表和正数门槛。")
+    groups: dict[str, list[float]] = {key: [] for key in "CBA"}
+    ids = set()
+    for row in rows:
+        key, label, score = row["id"], row["condition"], row["total"]
+        if not isinstance(key, str) or not key or key in ids:
+            raise ValueError("试验编号缺失或重复。")
+        if label not in groups or row.get("valid", True) is not True:
+            raise ValueError(f"试验 {key} 的条件无效或证据未通过。")
+        if type(score) not in (int, float) or not 0 <= score <= max_score:
+            raise ValueError(f"试验 {key} 的总分超出量表。")
+        ids.add(key)
+        groups[label].append(score)
+    if any(len(scores) != 3 for scores in groups.values()):
+        raise ValueError("每个条件应有三次有效试验。")
+    medians = {key: median(scores) for key, scores in groups.items()}
+    chosen = "C"
+    for label in "BA":
+        if medians[label] - medians[chosen] >= min_gap:
+            chosen = label
+    return {"selected": chosen, "medians": medians, "max_score": max_score, "min_gap": min_gap}
+
+
+def write_json(path: Path, payload: str) -> None:
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload.encode("utf-8"))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="审计仓库文本、预登记封存及消融门槛复核。")
+    parser.add_argument("--output", type=Path, help="将 JSON 直接写入指定 UTF-8 文件")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("inventory", help="只读列出 Git HEAD 中的候选文本").add_argument("repo", type=Path)
+    sub.add_parser("seal", help="生成预登记输入文件的 SHA-256").add_argument("files", nargs="+", type=Path)
+    criterion = sub.add_parser("gate", help="用已解盲的九份评分计算保留条件")
+    criterion.add_argument("scores", type=Path)
+    criterion.add_argument("--max-score", type=float, default=10)
+    criterion.add_argument("--min-gap", type=float, default=2)
+    args = parser.parse_args()
+    try:
+        if args.action == "inventory":
+            result = inventory(args.repo)
+        elif args.action == "seal":
+            result = seal(args.files)
+        else:
+            rows = json.loads(args.scores.read_text(encoding="utf-8-sig"))["trials"]
+            result = gate(rows, args.max_score, args.min_gap)
+        rendered = json.dumps(result, ensure_ascii=args.output is None, indent=2) + "\n"
+        if args.output is None:
+            print(rendered, end="")
+        else:
+            write_json(args.output, rendered)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
