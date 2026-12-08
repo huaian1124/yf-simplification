@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path, PurePosixPath
 from statistics import median
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 
 
@@ -36,6 +37,30 @@ def inventory(repo: Path) -> dict:
     return {"commit": commit, "files": files, "total_bytes": sum(item["bytes"] for item in files)}
 
 
+def summarize_inventory(inventory: dict, top: int) -> dict:
+    files = inventory["files"]
+    grouped = {}
+    for entry in files:
+        directory, separator, _ = entry["path"].partition("/")
+        group = grouped.setdefault(directory if separator else ".", [0, 0])
+        group[0] += 1
+        group[1] += entry["bytes"]
+    largest = sorted(files, key=lambda entry: (-entry["bytes"], entry["path"]))[:top]
+    directories = sorted(grouped.items(), key=lambda pair: (-pair[1][1], pair[0]))
+    return {
+        "commit": inventory["commit"][:12],
+        "file_count": len(files),
+        "total_bytes": inventory["total_bytes"],
+        "largest": [{"path": item["path"], "bytes": item["bytes"]} for item in largest],
+        "truncated": len(files) - len(largest),
+        "directories": [{"path": name, "files": count, "bytes": size}
+                        for name, (count, size) in directories[:top]],
+        "other": {"directories": max(0, len(directories) - top),
+                  "files": sum(count for _, (count, _) in directories[top:]),
+                  "bytes": sum(size for _, (_, size) in directories[top:])},
+    }
+
+
 def seal(paths: list[Path]) -> dict:
     return {
         "sealed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -52,7 +77,7 @@ def gate(rows: list[dict], max_score: float = 10, min_gap: float = 2) -> dict:
         key, label, score = row["id"], row["condition"], row["total"]
         if not isinstance(key, str) or not key or key in ids:
             raise ValueError("试验编号缺失或重复。")
-        if label not in groups or row.get("valid", True) is not True:
+        if label not in groups or row.get("valid") is not True:
             raise ValueError(f"试验 {key} 的条件无效或证据未通过。")
         if type(score) not in (int, float) or not 0 <= score <= max_score:
             raise ValueError(f"试验 {key} 的总分超出量表。")
@@ -73,7 +98,7 @@ def write_json(path: Path, payload: str) -> None:
     try:
         with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(payload.encode("utf-8"))
+            stream.write(payload.encode("utf-8", errors="backslashreplace"))
         temporary.replace(path)
     finally:
         if temporary is not None:
@@ -88,7 +113,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="审计仓库文本、预登记封存及消融门槛复核。")
     parser.add_argument("--output", type=Path, help="将 JSON 直接写入指定 UTF-8 文件")
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("inventory", help="只读列出 Git HEAD 中的候选文本").add_argument("repo", type=Path)
+    inv = sub.add_parser("inventory", help="只读列出 Git HEAD 中的候选文本")
+    inv.add_argument("repo", type=Path)
+    inv.add_argument("--summary", action="store_true", help="输出摘要。结合 --output 时把完整明细写到文件")
+    inv.add_argument("--top", type=int, default=10, help="摘要中最多列出的文件与目录数量，0 至 100")
     sub.add_parser("seal", help="生成预登记输入文件的 SHA-256").add_argument("files", nargs="+", type=Path)
     criterion = sub.add_parser("gate", help="用已解盲的九份评分计算保留条件")
     criterion.add_argument("scores", type=Path)
@@ -100,6 +128,10 @@ def main() -> None:
         command.add_argument("--max-score", type=float, default=10)
         command.add_argument("--min-gap", type=float, default=2)
     args = parser.parse_args()
+    if args.action == "inventory" and not 0 <= args.top <= 100:
+        parser.error("--top 需要介于 0 和 100 之间")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         if args.action == "inventory":
             result = inventory(args.repo)
@@ -109,11 +141,15 @@ def main() -> None:
             result = gate(load_scores(args.scores), args.max_score, args.min_gap)
             if args.action == "batch":
                 result = {"inventory": inventory(args.repo), "seal": seal(args.files), "gate": result}
-        rendered = json.dumps(result, ensure_ascii=args.output is None, indent=2) + "\n"
-        if args.output is None:
-            print(rendered, end="")
-        else:
-            write_json(args.output, rendered)
+        if args.output is not None:
+            write_json(args.output, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        summary = args.action == "inventory" and args.summary
+        if summary:
+            result = summarize_inventory(result, args.top)
+            if args.output is not None:
+                result["report"] = str(args.output)
+        if args.output is None or summary:
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

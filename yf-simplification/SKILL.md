@@ -2,12 +2,12 @@
 name: yf-simplification
 description: 审计 Git 仓库的 AGENTS.md、智能体技能、Cursor 规则、架构和规格说明。将可执行约束迁入代码、类型、lint、CI 和测试，运行预注册的 A/B/C 盲法消融，再按实测门槛删减文本和交付证据。用于用户要求精简智能体指令、核算上下文开销或证明哪些技能文档值得保留时。
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # yf-simplification
 
-1. 用 audit.py inventory 盘点 Git 基线，再定位宿主入口和被引用规则。登记原文、依据和字节。保留注册元数据与许可。
+1. 用 audit.py inventory 盘点 Git 基线。大仓库先读 --summary，详细列表用 --output 写文件。再定位宿主入口和被引用规则。登记原文、依据和字节。保留注册元数据与许可。
 2. 将能强制执行的规则迁到现有代码、lint 或 CI。用反例验证，冻结共同基线。
 3. 预登记真实任务、盲评分、预算、失效规则及保留门槛。先用 audit.py seal 封存，再独立运行 A 完整、B 任务相关、C 最简各三次。统一输入，隔离条件和评分信息。
 4. 审计实际读取和产物，盲评落盘后解盲。用 audit.py gate 复核，按实测范围删减并交证据。样本不足标为待验证。

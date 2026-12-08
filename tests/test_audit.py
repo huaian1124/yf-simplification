@@ -44,7 +44,7 @@ class AuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             scores = Path(directory) / "scores.json"
             scores.write_text(json.dumps({"trials": [
-                {"id": f"{label}{n}", "condition": label, "total": score}
+                {"id": f"{label}{n}", "condition": label, "total": score, "valid": True}
                 for label, score in zip("ABC", (9, 7, 6)) for n in range(3)
             ]}), encoding="utf-8")
             repo = AUDIT.parents[2]
@@ -54,6 +54,42 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(report["inventory"], json.loads(self.run_audit("inventory", repo).stdout))
             self.assertEqual(report["gate"], json.loads(self.run_audit("gate", scores, "--min-gap", "3").stdout))
             self.assertEqual(report["seal"]["sha256"], json.loads(self.run_audit("seal", AUDIT).stdout)["sha256"])
+
+
+    def test_summary_matches_full_inventory_and_keeps_original_unicode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            for path, size in (("甲/规则.md", 11), ("甲/补充.md", 5), ("乙/说明.md", 7), ("根.md", 4)):
+                member = repo / path
+                member.parent.mkdir(exist_ok=True)
+                member.write_bytes(b"a" * size)
+            git = ["git", "-C", str(repo)]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-qm", "测试"], check=True)
+            output = repo / "完整清单.json"
+            run = self.run_audit("--output", output, "inventory", repo, "--summary", "--top", "2")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("甲/规则.md", run.stdout)
+            summary = json.loads(run.stdout)
+            full = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(summary["commit"], full["commit"][:12])
+            self.assertEqual(summary["file_count"], len(full["files"]))
+            self.assertEqual(summary["total_bytes"], sum(item["bytes"] for item in full["files"]))
+            self.assertEqual(summary["largest"], [{"path": "甲/规则.md", "bytes": 11}, {"path": "乙/说明.md", "bytes": 7}])
+            self.assertEqual(sum(item["bytes"] for item in summary["directories"]) + summary["other"]["bytes"], 27)
+            self.assertEqual(summary["truncated"], 2)
+
+    def test_gate_requires_explicit_valid_for_all_trials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scores = Path(directory) / "scores.json"
+            rows = [{"id": f"{label}{index}", "condition": label, "total": 8, "valid": True}
+                    for label in "ABC" for index in range(3)]
+            del rows[0]["valid"]
+            scores.write_text(json.dumps({"trials": rows}), encoding="utf-8")
+            result = self.run_audit("gate", scores)
+            self.assertEqual(result.returncode, 2, result.stdout)
 
 
 if __name__ == "__main__":
