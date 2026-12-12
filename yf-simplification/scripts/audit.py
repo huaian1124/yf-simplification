@@ -4,7 +4,7 @@ import argparse
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
-from heapq import nsmallest
+from bisect import insort
 import json
 from math import isfinite
 from pathlib import Path, PurePosixPath
@@ -19,45 +19,67 @@ RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".aider.conf.yml"
               "agents", "claude", "gemini", "spec", "skill"}
 
 
-def inventory(repo: Path) -> dict:
+def tree_records(repo: Path, commit: str):
+    command = ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", commit]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        pending = b""
+        while block := process.stdout.read(65536):
+            records = (pending + block).split(b"\0")
+            pending = records.pop()
+            yield from records
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+        if pending:
+            raise ValueError("Git 文件记录不完整。")
+
+
+def inventory(repo: Path, summary_top: int | None = None) -> dict:
     prefix, commit = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--show-prefix", "HEAD"]
     ).splitlines()
     if prefix:
         raise ValueError("请指定 Git 仓库根目录，避免盘点范围扩大到上级仓库。")
     commit = commit.decode("ascii")
-    names = subprocess.check_output(
-        ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", commit]
-    )
-    files = []
-    for record in names.split(b"\0"):
-        if not record:
-            continue
+    entries = candidate_files(tree_records(repo, commit))
+    if summary_top is not None:
+        return summarize_inventory({"commit": commit, "files": entries}, summary_top)
+    files = list(entries)
+    return {"commit": commit, "files": files, "total_bytes": sum(item["bytes"] for item in files)}
+
+
+def candidate_files(records):
+    for record in records:
         header, rel = record.decode("utf-8", errors="surrogateescape").split("\t", 1)
         mode, kind, digest, size = header.split()
         path = PurePosixPath(rel.lower())
         rule_dir = path.parts[:2] == (".cursor", "rules") or path.parts[0] in {".clinerules", ".windsurf"}
         if kind == "blob" and (path.suffix in TEXT_SUFFIXES or path.name in RULE_NAMES or rule_dir):
-            files.append({"path": rel, "bytes": int(size), "blob": digest, "symlink": mode == "120000"})
-    return {"commit": commit, "files": files, "total_bytes": sum(item["bytes"] for item in files)}
+            yield {"path": rel, "bytes": int(size), "blob": digest, "symlink": mode == "120000"}
 
 
 def summarize_inventory(inventory: dict, top: int) -> dict:
-    files = inventory["files"]
     grouped = {}
-    for entry in files:
+    largest = []
+    count = total = 0
+    for entry in inventory["files"]:
+        count += 1
+        total += entry["bytes"]
+        key = (-entry["bytes"], entry["path"])
+        if top and (len(largest) < top or key < largest[-1]):
+            insort(largest, key)
+            if len(largest) > top:
+                largest.pop()
         directory, separator, _ = entry["path"].partition("/")
         group = grouped.setdefault(directory if separator else ".", [0, 0])
         group[0] += 1
         group[1] += entry["bytes"]
-    largest = nsmallest(top, files, key=lambda entry: (-entry["bytes"], entry["path"]))
     directories = sorted(grouped.items(), key=lambda pair: (-pair[1][1], pair[0]))
     return {
         "commit": inventory["commit"][:12],
-        "file_count": len(files),
-        "total_bytes": inventory["total_bytes"],
-        "largest": [{"path": item["path"], "bytes": item["bytes"]} for item in largest],
-        "truncated": len(files) - len(largest),
+        "file_count": count,
+        "total_bytes": total,
+        "largest": [{"path": path, "bytes": -size} for size, path in largest],
+        "truncated": count - len(largest),
         "directories": [{"path": name, "files": count, "bytes": size}
                         for name, (count, size) in directories[:top]],
         "other": {"directories": max(0, len(directories) - top),
@@ -121,8 +143,22 @@ def write_json(path: Path, payload: str) -> None:
 def unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("评分 JSON 中存在重复字段。")
+        raise ValueError("JSON 中存在重复字段。")
     return result
+
+
+def verify_seal(path: Path, current: dict) -> None:
+    original = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    expected = original.get("sha256") if isinstance(original, dict) else None
+    if not isinstance(expected, dict) or not expected:
+        raise ValueError("原封存清单缺少有效的 sha256 对象。")
+    # 仅比较命令行指定文件的摘要，不打开清单内提供的路径。
+    actual = current["sha256"]
+    if expected.keys() != actual.keys():
+        raise ValueError("封存与复核的文件集合不一致，请按原路径逐项提供。")
+    changed = [name for name, digest in actual.items() if expected[name] != digest]
+    if changed:
+        raise ValueError("封存后文件内容发生变化：" + "、".join(changed))
 
 
 def load_scores(path: Path) -> list[dict]:
@@ -144,6 +180,7 @@ def main() -> None:
     batch.add_argument("repo", type=Path)
     batch.add_argument("scores", type=Path)
     batch.add_argument("files", type=Path, nargs="+")
+    batch.add_argument("--verify-seal", type=Path, metavar="原始清单", help="评分前核对原封存清单的文件集合和摘要")
     for command in (criterion, batch):
         command.add_argument("--max-score", type=float, default=10)
         command.add_argument("--min-gap", type=float, default=2)
@@ -157,22 +194,29 @@ def main() -> None:
             inputs = list(getattr(args, "files", []))
             if hasattr(args, "scores"):
                 inputs.append(args.scores)
+            if getattr(args, "verify_seal", None):
+                inputs.append(args.verify_seal)
             if args.output.resolve() in {path.resolve() for path in inputs}:
                 parser.error("输出文件必须与封存材料和评分文件分开。")
+        summary = args.action == "inventory" and args.summary
         if args.action == "inventory":
-            result = inventory(args.repo)
+            result = inventory(args.repo, args.top if summary and args.output is None else None)
         elif args.action == "seal":
             result = seal(args.files)
         else:
+            if args.action == "batch":
+                current = seal(args.files)
+                if args.verify_seal:
+                    verify_seal(args.verify_seal, current)
             result = gate(load_scores(args.scores), args.max_score, args.min_gap)
             if args.action == "batch":
-                result = {"inventory": inventory(args.repo), "seal": seal(args.files), "gate": result}
+                result = {"inventory": inventory(args.repo), "seal": current, "gate": result}
+                if args.verify_seal:
+                    result["seal_verified"] = True
         if args.output is not None:
             write_json(args.output, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        summary = args.action == "inventory" and args.summary
-        if summary:
-            result = summarize_inventory(result, args.top)
-            if args.output is not None:
+            if summary:
+                result = summarize_inventory(result, args.top)
                 result["report"] = str(args.output)
         if args.output is None or summary:
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -77,6 +78,35 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["sha256"][str(AUDIT)], hashlib.sha256(AUDIT.read_bytes()).hexdigest())
 
+    def test_compare_original_seal_before_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plan, rubric, scores = root / "预登记.md", root / "评分器.py", root / "scores.json"
+            manifest, report = root / "seal.json", root / "result.json"
+            plan.write_bytes(b"original")
+            rubric.write_bytes(b"v1")
+            scores.write_text(json.dumps({"trials": [
+                {"id": f"{c}{i}", "condition": c, "total": 6, "valid": True}
+                for c in "ABC" for i in range(3)
+            ]}), encoding="utf-8")
+            self.assertEqual(self.run_audit("--output", manifest, "seal", plan, rubric).returncode, 0)
+            args = ("batch", AUDIT.parents[2], scores, rubric, plan, "--verify-seal", manifest)
+            result = self.run_audit("--output", report, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = report.read_bytes()
+            self.assertTrue(json.loads(saved)["seal_verified"])
+            before = manifest.read_bytes()
+            self.assertEqual(self.run_audit("--output", manifest, *args).returncode, 2)
+            self.assertEqual(manifest.read_bytes(), before)
+            self.assertEqual(self.run_audit("batch", AUDIT.parents[2], scores, plan,
+                                            "--verify-seal", manifest).returncode, 2)
+            rubric.write_bytes(b"v2")
+            result = self.run_audit("--output", report, *args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("评分器.py", result.stderr)
+            self.assertEqual(report.read_bytes(), saved)
+            self.assertEqual(manifest.read_bytes(), before)
+
     def test_batch_matches_each_individual_result(self):
         with tempfile.TemporaryDirectory() as directory:
             scores = Path(directory) / "scores.json"
@@ -111,12 +141,34 @@ class AuditTests(unittest.TestCase):
             self.assertIn("甲/规则.md", run.stdout)
             summary = json.loads(run.stdout)
             full = json.loads(output.read_text(encoding="utf-8"))
+            streamed = self.run_audit("inventory", repo, "--summary", "--top", "2")
+            self.assertEqual(json.loads(streamed.stdout), {k: v for k, v in summary.items() if k != "report"})
             self.assertEqual(summary["commit"], full["commit"][:12])
             self.assertEqual(summary["file_count"], len(full["files"]))
             self.assertEqual(summary["total_bytes"], sum(item["bytes"] for item in full["files"]))
             self.assertEqual(summary["largest"], [{"path": "甲/规则.md", "bytes": 11}, {"path": "乙/说明.md", "bytes": 7}])
             self.assertEqual(sum(item["bytes"] for item in summary["directories"]) + summary["other"]["bytes"], 27)
             self.assertEqual(summary["truncated"], 2)
+
+    def test_summary_matches_full_for_unicode_chunk_boundaries_and_top_zero(self):
+        from importlib.util import module_from_spec, spec_from_file_location
+        from unittest.mock import patch
+        spec = spec_from_file_location("audit", AUDIT)
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        records = [f"100644 blob abc {n % 4 + 1}\t文档/条目{n:05}.md\0".encode() for n in range(4500)]
+        with patch.object(mod.subprocess, "Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.stdout = io.BytesIO(b"".join(records))
+            process.wait.return_value = 0
+            entries = list(mod.candidate_files(mod.tree_records(Path("."), "fixture")))
+        self.assertEqual(len(entries), len(records))
+        for top in (0, 10, 100):
+            result = mod.summarize_inventory({"commit": "fixture", "files": iter(entries)}, top)
+            expected = sorted(entries, key=lambda item: (-item["bytes"], item["path"]))[:top]
+            self.assertEqual([i["path"] for i in result["largest"]], [i["path"] for i in expected])
+            self.assertEqual(result["file_count"], 4500)
+            self.assertEqual(result["total_bytes"], 11250)
 
     def test_gate_requires_explicit_valid_for_all_trials(self):
         with tempfile.TemporaryDirectory() as directory:

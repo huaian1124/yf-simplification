@@ -8,11 +8,19 @@ python -X utf8 "<技能目录>/scripts/audit.py" --output "<证据目录>/seal.j
 python -X utf8 "<技能目录>/scripts/audit.py" --output "<证据目录>/gate.json" gate "<已解盲评分.json>"
 ~~~
 
-大仓库可在 inventory 后加 --summary。使用 --output inventory.json 时详细列表写盘，标准输出给文件总数、总字节、最大的文件与目录及省略条数。--top 控制各列表的数量，默认 10。完整列表中的提交和 Git blob ID 用于复核。
+大仓库可在 inventory 后加 --summary。不写明细时按块读 Git 记录，只保留目录统计和所需的最大文件列表。使用 --output inventory.json 时详细列表写盘，标准输出给文件总数、总字节、最大的文件与目录及省略条数。--top 控制各列表的数量，默认 10。完整列表中的提交和 Git blob ID 用于复核。
 
 盘点脚本只接受仓库根目录，读取 Git HEAD。传入子目录会报错。只有文件副本时，可做文件清单和逐条分类，标明缺少提交和构建环境。只开放读取时，可交付清单、规则归类和预登记草案。
 
 审核已完成的实验时，可用 audit.py batch <仓库> <已解盲评分.json> <预登记文件> <评分器> 一次输出三个结论。预登记仍须在实验前单独运行 seal。
+
+有实验前保管的原清单时使用下列命令，文件路径写法和当时保持一致，顺序可变。
+
+~~~sh
+python -X utf8 "<技能目录>/scripts/audit.py" --output "<证据目录>/复核.json" batch "<仓库根目录>" "<已解盲评分.json>" "<预登记文件>" "<评分器>" --verify-seal "<证据目录>/seal.json"
+~~~
+
+脚本只读取显式指定的材料。文件集合或摘要不符时退出 2，不写本次报告，不覆盖旧报告。核验通过会写入 seal_verified=true。未提供 --verify-seal 的批处理只计算本次摘要，不能证明与实验前一致。原清单需独立可信保存，核验本身无法证明清单创建时间。
 
 ## 宿主入口
 
