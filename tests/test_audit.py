@@ -35,6 +35,43 @@ class AuditTests(unittest.TestCase):
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual(output.read_bytes(), previous)
 
+    def test_outputs_never_replace_input_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "scores.json"
+            rows = [{"id": f"{label}{n}", "condition": label, "total": 7, "valid": True}
+                    for label in "ABC" for n in range(3)]
+            original = json.dumps({"trials": rows}).encode()
+            for command in (("seal", source), ("gate", source), ("batch", AUDIT.parents[2], source, AUDIT)):
+                with self.subTest(command=command[0]):
+                    source.write_bytes(original)
+                    result = self.run_audit("--output", source, *command)
+                    self.assertEqual(source.read_bytes(), original)
+                    self.assertEqual(result.returncode, 2)
+
+    def test_ambiguous_scores_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "scores.json"
+            rows = [{"id": f"{label}{n}", "condition": label, "total": 7, "valid": True}
+                    for label in "ABC" for n in range(3)]
+            data = json.dumps({"trials": rows})
+            for invalid in (data.replace('"valid": true', '"valid": false,"valid": true', 1),
+                            data.replace('"A0"', '"  "'), data.replace('"A1"', '" A0 "')):
+                source.write_text(invalid, encoding="utf-8")
+                self.assertEqual(self.run_audit("gate", source).returncode, 2)
+
+    def test_decimal_gap_at_the_exact_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "scores.json"
+            rows = [{"id": f"{label}{n}", "condition": label, "total": score, "valid": True}
+                    for label, score in zip("ABC", (5, 7.6, 7.4)) for n in range(3)]
+            source.write_text(json.dumps({"trials": rows}), encoding="utf-8")
+            result = self.run_audit("gate", source, "--min-gap", "0.2")
+            self.assertEqual(json.loads(result.stdout)["selected"], "B")
+
+    def test_inventory_does_not_silently_include_parent_repo(self):
+        result = self.run_audit("inventory", AUDIT.parent)
+        self.assertEqual(result.returncode, 2)
+
     def test_legacy_stdout_remains_json(self):
         result = self.run_audit("seal", AUDIT)
         self.assertEqual(result.returncode, 0, result.stderr)

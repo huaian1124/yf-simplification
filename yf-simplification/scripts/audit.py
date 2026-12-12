@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
+from heapq import nsmallest
 import json
 from math import isfinite
 from pathlib import Path, PurePosixPath
@@ -18,9 +20,12 @@ RULE_NAMES = {".cursorrules", ".windsurfrules", ".clinerules", ".aider.conf.yml"
 
 
 def inventory(repo: Path) -> dict:
-    commit = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], encoding="ascii"
-    ).strip()
+    prefix, commit = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--show-prefix", "HEAD"]
+    ).splitlines()
+    if prefix:
+        raise ValueError("请指定 Git 仓库根目录，避免盘点范围扩大到上级仓库。")
+    commit = commit.decode("ascii")
     names = subprocess.check_output(
         ["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", commit]
     )
@@ -45,7 +50,7 @@ def summarize_inventory(inventory: dict, top: int) -> dict:
         group = grouped.setdefault(directory if separator else ".", [0, 0])
         group[0] += 1
         group[1] += entry["bytes"]
-    largest = sorted(files, key=lambda entry: (-entry["bytes"], entry["path"]))[:top]
+    largest = nsmallest(top, files, key=lambda entry: (-entry["bytes"], entry["path"]))
     directories = sorted(grouped.items(), key=lambda pair: (-pair[1][1], pair[0]))
     return {
         "commit": inventory["commit"][:12],
@@ -61,10 +66,18 @@ def summarize_inventory(inventory: dict, top: int) -> dict:
     }
 
 
+def file_digest(path: Path) -> str:
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def seal(paths: list[Path]) -> dict:
     return {
         "sealed_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "sha256": {str(path): sha256(path.read_bytes()).hexdigest() for path in paths},
+        "sha256": {str(path): file_digest(path) for path in paths},
     }
 
 
@@ -75,8 +88,8 @@ def gate(rows: list[dict], max_score: float = 10, min_gap: float = 2) -> dict:
     ids = set()
     for row in rows:
         key, label, score = row["id"], row["condition"], row["total"]
-        if not isinstance(key, str) or not key or key in ids:
-            raise ValueError("试验编号缺失或重复。")
+        if not isinstance(key, str) or not key or key.strip() != key or key in ids:
+            raise ValueError("试验编号缺失、含首尾空白或重复。")
         if label not in groups or row.get("valid") is not True:
             raise ValueError(f"试验 {key} 的条件无效或证据未通过。")
         if type(score) not in (int, float) or not 0 <= score <= max_score:
@@ -88,7 +101,7 @@ def gate(rows: list[dict], max_score: float = 10, min_gap: float = 2) -> dict:
     medians = {key: median(scores) for key, scores in groups.items()}
     chosen = "C"
     for label in "BA":
-        if medians[label] - medians[chosen] >= min_gap:
+        if Decimal(str(medians[label])) - Decimal(str(medians[chosen])) >= Decimal(str(min_gap)):
             chosen = label
     return {"selected": chosen, "medians": medians, "max_score": max_score, "min_gap": min_gap}
 
@@ -105,8 +118,15 @@ def write_json(path: Path, payload: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("评分 JSON 中存在重复字段。")
+    return result
+
+
 def load_scores(path: Path) -> list[dict]:
-    return json.loads(path.read_text(encoding="utf-8-sig"))["trials"]
+    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)["trials"]
 
 
 def main() -> None:
@@ -133,6 +153,12 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
+        if args.output is not None:
+            inputs = list(getattr(args, "files", []))
+            if hasattr(args, "scores"):
+                inputs.append(args.scores)
+            if args.output.resolve() in {path.resolve() for path in inputs}:
+                parser.error("输出文件必须与封存材料和评分文件分开。")
         if args.action == "inventory":
             result = inventory(args.repo)
         elif args.action == "seal":
@@ -150,7 +176,7 @@ def main() -> None:
                 result["report"] = str(args.output)
         if args.output is None or summary:
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
 
